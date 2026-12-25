@@ -223,18 +223,26 @@ fn observe(case: &Case, store: &Store) -> Result<Value> {
         "refs" | "callers" | "callees" => {
             let answer = explore(store, root, &case.symbol)?;
             let resolved = !answer.symbol.file.is_empty();
-            let hits: Vec<String> = if case.kind == "callees" {
-                answer
+            // Relationship-edge kinds matter: `refs` sees every incoming edge,
+            // while `callers` and `callees` see only call edges. A plain
+            // `references` edge is a mention, never a call.
+            let hits: Vec<String> = match case.kind.as_str() {
+                "callees" => answer
                     .callees
                     .iter()
                     .map(|c| format!("{}@{}:{}", c.qname, c.file, c.line))
-                    .collect()
-            } else {
-                answer
+                    .collect(),
+                "callers" => answer
                     .callers
                     .iter()
                     .map(|c| format!("{}@{}:{}", c.qname, c.rel_path, c.line))
-                    .collect()
+                    .collect(),
+                "refs" => answer
+                    .refs
+                    .iter()
+                    .map(|c| format!("{}@{}:{}", c.qname, c.rel_path, c.line))
+                    .collect(),
+                _ => unreachable!("matched arm only covers these kinds"),
             };
             Ok(json!({ "resolved": resolved, "hits": sorted(hits) }))
         }
@@ -513,6 +521,49 @@ mod tests {
         ] {
             assert!(kinds.contains(&kind), "fixture must exercise {kind}");
         }
+    }
+
+    #[test]
+    fn relationship_edges_distinguish_refs_from_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edges.json");
+        std::fs::write(
+            &path,
+            r#"{"schema":"mn-kg/1","cases":[
+                {"id":"refs-include-calls-and-plain-references","kind":"refs","symbol":"shop::charge",
+                 "symbols":[
+                   {"id":1,"qname":"shop::checkout","kind":"function","file":"src/shop.rs","line":10},
+                   {"id":2,"qname":"shop::charge","kind":"function","file":"src/shop.rs","line":20},
+                   {"id":3,"qname":"shop::preview","kind":"function","file":"src/shop.rs","line":30}],
+                 "edges":[
+                   {"source":1,"target":2,"kind":"calls"},
+                   {"source":3,"target":2,"kind":"references"}],
+                 "expect":{"resolved":true,"hits":["shop::checkout@src/shop.rs:10","shop::preview@src/shop.rs:30"]}},
+                {"id":"callers-exclude-plain-references","kind":"callers","symbol":"shop::charge",
+                 "symbols":[
+                   {"id":1,"qname":"shop::checkout","kind":"function","file":"src/shop.rs","line":10},
+                   {"id":2,"qname":"shop::charge","kind":"function","file":"src/shop.rs","line":20},
+                   {"id":3,"qname":"shop::preview","kind":"function","file":"src/shop.rs","line":30}],
+                 "edges":[
+                   {"source":1,"target":2,"kind":"calls"},
+                   {"source":3,"target":2,"kind":"references"}],
+                 "expect":{"resolved":true,"hits":["shop::checkout@src/shop.rs:10"]}},
+                {"id":"callees-exclude-plain-references","kind":"callees","symbol":"shop::checkout",
+                 "symbols":[
+                   {"id":1,"qname":"shop::checkout","kind":"function","file":"src/shop.rs","line":10},
+                   {"id":2,"qname":"shop::charge","kind":"function","file":"src/shop.rs","line":20},
+                   {"id":4,"qname":"shop::refund","kind":"function","file":"src/shop.rs","line":40}],
+                 "edges":[
+                   {"source":1,"target":2,"kind":"calls"},
+                   {"source":1,"target":4,"kind":"references"}],
+                 "expect":{"resolved":true,"hits":["shop::charge@src/shop.rs:20"]}}
+            ]}"#,
+        )
+        .unwrap();
+        let report = verify(&path).expect("verify relationship edge fixture");
+        assert_eq!(report["gate"], "pass", "fixture: {report}");
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["passed"], 3);
     }
 
     #[test]

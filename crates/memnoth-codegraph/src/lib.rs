@@ -364,11 +364,21 @@ pub struct EnvReport {
     pub undeclared: Vec<EnvDeclared>,
 }
 
+/// Relation kinds that represent a call edge rather than a plain reference.
+/// The indexer writes `calls`; `call` is accepted as a legacy alias.
+pub const CALL_EDGE_KINDS: [&str; 2] = ["calls", "call"];
+
 /// Explore result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExploreResult {
     pub symbol: SymbolInfo,
+    /// Every incoming relationship edge, including plain references.
+    /// Internal to the engine: MCP `kg_explore` publishes callers/callees only.
+    #[serde(skip)]
+    pub refs: Vec<Caller>,
+    /// Incoming call edges only; plain references are excluded.
     pub callers: Vec<Caller>,
+    /// Outgoing call edges only; plain references are excluded.
     pub callees: Vec<Callee>,
     pub stale_files: u64,
     /// How the caller and callee edges were produced.
@@ -1423,23 +1433,34 @@ pub fn explore(store: &Store, _root: &Path, qname: &str) -> Result<ExploreResult
         };
 
         let mut stmt = store.conn.prepare(
-            "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.source_id = s.id WHERE r.target_id = ?"
+            "SELECT s.qname, s.file_path, s.span_start, r.kind FROM relations r JOIN symbols s ON r.source_id = s.id WHERE r.target_id = ?"
         )?;
         let mut cursor = stmt.query(params![id])?;
+        let mut refs = Vec::new();
         let mut callers = Vec::new();
         while let Some(row) = cursor.next()? {
-            callers.push(Caller {
+            let kind: String = row.get(3)?;
+            let caller = Caller {
                 qname: row.get(0)?,
                 file: row.get(1)?,
                 line: row.get::<_, i64>(2)? as usize,
                 rel_path: row.get(1)?,
                 kind: "symbol".to_string(),
-            });
+            };
+            if CALL_EDGE_KINDS.contains(&kind.as_str()) {
+                callers.push(caller.clone());
+            }
+            refs.push(caller);
         }
 
-        let mut stmt = store.conn.prepare(
-            "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.target_id = s.id WHERE r.source_id = ?"
-        )?;
+        let call_kinds = CALL_EDGE_KINDS
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT s.qname, s.file_path, s.span_start FROM relations r JOIN symbols s ON r.target_id = s.id WHERE r.source_id = ? AND r.kind IN ({call_kinds})"
+        ))?;
         let mut cursor = stmt.query(params![id])?;
         let mut callees = Vec::new();
         while let Some(row) = cursor.next()? {
@@ -1452,6 +1473,7 @@ pub fn explore(store: &Store, _root: &Path, qname: &str) -> Result<ExploreResult
 
         return Ok(ExploreResult {
             symbol,
+            refs,
             callers,
             callees,
             stale_files: 0,
@@ -1472,6 +1494,7 @@ pub fn explore(store: &Store, _root: &Path, qname: &str) -> Result<ExploreResult
             doc_comment: None,
             source: String::new(),
         },
+        refs: Vec::new(),
         callers: Vec::new(),
         callees: Vec::new(),
         stale_files: 0,
@@ -2156,5 +2179,43 @@ mod unified_collector_tests {
             "let x = truth_probe, y = 1;",
             "truth_probe"
         ));
+    }
+
+    #[test]
+    fn explore_distinguishes_call_edges_from_plain_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(&dir.path().join("graph.db")).unwrap();
+        let conn = store.conn();
+        for (id, qname, line) in [
+            (1, "shop::charge", 20),
+            (2, "shop::checkout", 10),
+            (3, "shop::preview", 30),
+            (4, "shop::refund", 40),
+        ] {
+            conn.execute(
+                "INSERT INTO symbols (id, qname, kind, file_path, span_start, span_end)
+                 VALUES (?1, ?2, 'function', 'src/shop.rs', ?3, ?4)",
+                rusqlite::params![id, qname, line, line + 1],
+            )
+            .unwrap();
+        }
+        for (source, target, kind) in [(2, 1, "calls"), (3, 1, "references"), (2, 4, "references")]
+        {
+            conn.execute(
+                "INSERT INTO relations (source_id, target_id, kind) VALUES (?1, ?2, ?3)",
+                rusqlite::params![source, target, kind],
+            )
+            .unwrap();
+        }
+
+        let answer = explore(&store, dir.path(), "shop::charge").unwrap();
+        let refs: Vec<&str> = answer.refs.iter().map(|r| r.qname.as_str()).collect();
+        let callers: Vec<&str> = answer.callers.iter().map(|r| r.qname.as_str()).collect();
+        assert_eq!(refs, vec!["shop::checkout", "shop::preview"]);
+        assert_eq!(callers, vec!["shop::checkout"]);
+
+        let answer = explore(&store, dir.path(), "shop::checkout").unwrap();
+        let callees: Vec<&str> = answer.callees.iter().map(|c| c.qname.as_str()).collect();
+        assert_eq!(callees, vec!["shop::charge"]);
     }
 }
